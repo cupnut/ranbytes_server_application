@@ -5,11 +5,33 @@
 #include <thread>
 #include <atomic>
 
-#define INVALID_SOCKET_VALUE -1
+#ifdef _WIN32
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
+  #include <errno.h>
+  #define close closesocket           // On windows, function closesocket does the job of close
+  #define poll WSAPoll
+  #else
+  #include <sys/socket.h>
+  #include <netinet/in.h>
+  #include <arpa/inet.h>
+  #include <unistd.h>
+  #include <poll.h>
+  #include <fcntl.h>
+#endif
 
-#define MESSAGE_MAX_SIZE 1 << 24
+#define INVALID_SOCKET_VALUE -1
+#define MESSAGE_MAX_SIZE 4096
 
 typedef uint8_t u8;
+
+struct clientstate_t {
+  clientstate_t() = default;
+
+  std::vector<u8> partial_len;
+  std::vector<u8> partial_contents;
+  uint32_t expectedlen;
+};
 
 class tcpserver_t {
 public:
@@ -26,9 +48,10 @@ public:
 
 private:
   void append_message(const u8* msg, uint32_t size);
+  void poll_loop();
+  void swapremove(size_t index);
   // TODO consider multiplexed event-driven single-threaded IO using select/poll/epoll
-  void handle_client(int clientfd);
-  void remove_thread(int clientfd);
+  int handle_client(size_t index);
 
 private:
   int port_;
@@ -41,11 +64,11 @@ private:
   size_t maxCapacity_;
 
   // TODO consider thread pooling with queue of tasks and worker loops
-  std::unordered_map<int, std::thread> fdToThread_;
-  std::vector<int> clientfds_;
-  std::mutex threadsMut_;
+  std::vector<struct pollfd> pollfds_;
+  std::vector<clientstate_t> clientstates_;
+  std::thread io_thread_;
 
   std::atomic<bool> running_{true};
   int serverfd_ = INVALID_SOCKET_VALUE;
-  bool wsaInitialized_ = false;
+  bool wsa_initialized_ = false;
 };
