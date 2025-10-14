@@ -1,41 +1,38 @@
 #include "server.h"
 #include <algorithm>
 
-#define POLL_TIMEOUT_MS 1000
-
-tcpserver_t::tcpserver_t(int port) 
-  : port_(port), active_receiving_backbuffer_(&receiving_backbuffer1_), working_receiving_backbuffer_(&receiving_backbuffer2_), 
-    active_receiving_messagebuffer_(&receiving_messagebuffer1_), working_receiving_messagebuffer_(&receiving_messagebuffer2_),
-    active_sending_backbuffer_(&sending_backbuffer1_), working_sending_backbuffer_(&sending_backbuffer2_),
-    active_sending_messagebuffer_(&sending_messagebuffer1_), working_sending_messagebuffer_(&sending_messagebuffer2_)
-  {}
+tcpserver_t::tcpserver_t(int port) :
+  port_(port)
+{}
 
 tcpserver_t::~tcpserver_t() {
-  stop();
+  Stop();
 }
 
-void tcpserver_t::start() {
+void tcpserver_t::Start() {
   #ifdef _WIN32
+  // Initialize Winsock library (version 2.2)
     WSADATA wsadata;
-    // Initialize Winsock library (version 2.2)
-    if(WSAStartup(MAKEWORD(2, 2), &wsadata) != 0) { 
-      // error
-      return; 
+    if(WSAStartup(MAKEWORD(2, 2), &wsadata) != 0) {
+      // Error
+      // TODO
+      return;
     }
-    wsa_initialized_ = true;
+    wsaIntitialized_ = true;
   #endif
 
   #ifdef _WIN32
     // Windows returns INVALID_SOCKET on error, which when cast to int equals -1
-    serverfd_ = (int) socket(AF_INET, SOCK_STREAM, 0);
+    serverfd_ = (int)socket(AF_INET, SOCK_STREAM, 0);
   #else
     serverfd_ = socket(AF_INET, SOCK_STREAM, 0);
   #endif
-  if(serverfd_ == INVALID_SOCKET_VALUE) {
-    stop();
-    return;
-  }
-
+    if(serverfd_ == INVALID_SOCKET_VALUE) {
+      // TODO
+      Stop();
+      return;
+    }
+    
   // Set server socket to non-block
   #ifdef _WIN32
     u_long mode = 1;
@@ -50,408 +47,370 @@ void tcpserver_t::start() {
   addr.sin_port = htons(port_);
 
   if(bind(serverfd_, (sockaddr*)&addr, sizeof(addr)) < 0) {
-    stop();
+    // TODO
+    Stop();
     return;
   }
 
   if(listen(serverfd_, 5) < 0) {
-    stop();
+    // TODO
+    Stop();
     return;
   }
 
-  // Initialize accept socket and start polling
-  pollfds_.emplace_back(
-    (SOCKET)serverfd_, 
-    POLLIN, // Wait for incoming connections
-    0
-  );
+  // Register server accept socket and listen to POLLIN events
+  pollfds_.emplace_back((SOCKET)serverfd_, POLLIN, 0);
+  // Ignored for server, but has to be here for index synchonosity
+  iostagings_.emplace_back();
 
-  client_iostates_.emplace_back(); // Ignored for server, but has to be here for synchronosity
-
-  // Start IO thread
-  io_thread_ = std::thread(&tcpserver_t::poll_loop, this);
+  running_ = true;
+  // Start io thread
+  iothread_ = std::thread(&tcpserver_t::StartPolling, this);
 }
 
-void tcpserver_t::stop(){
-  running_ = false; // std::memory_order_seq_cst per default
+void tcpserver_t::Stop() {
+  running_ = false;
 
-  if(io_thread_.joinable()) {
-    io_thread_.join();
+  if(iothread_.joinable()) iothread_.join();
+
+  for(auto& pfd : pollfds_) {
+    if(pfd.fd != INVALID_SOCKET_VALUE) close(pfd.fd);
   }
 
-  for(size_t i = 0; i < pollfds_.size(); ++i) {
-    if(pollfds_[i].fd != INVALID_SOCKET_VALUE)
-      close(pollfds_[i].fd); // Close all open sockets
-  }
-
-  sending_backbuffer1_.clear();
-  sending_backbuffer2_.clear();
-  sending_messagebuffer1_.clear();
-  sending_messagebuffer2_.clear();
-  receiving_backbuffer1_.clear();
-  receiving_backbuffer2_.clear();
-  receiving_messagebuffer1_.clear();
-  receiving_messagebuffer2_.clear();
+  serverfd_ = INVALID_SOCKET_VALUE;
 
   pollfds_.clear();
-  client_iostates_.clear();
-  fd_to_index_.clear();
-  serverfd_ = INVALID_SOCKET_VALUE;
-  
+  iostagings_.clear();
+
   #ifdef _WIN32
-    if(wsa_initialized_) {
+    if(wsaIntitialized_) {
       WSACleanup(); // Cleanup windows networking dll
-      wsa_initialized_ = false;
+      wsaIntitialized_ = false;
     }
   #endif
 }
 
-bool tcpserver_t::is_running() {
+bool tcpserver_t::IsRunning() {
   return running_;
 }
 
-void tcpserver_t::swap_buffers() {
-  std::lock_guard<std::mutex> lock(buffermut_);
-  std::swap(active_receiving_backbuffer_, working_receiving_backbuffer_);
-  std::swap(active_receiving_messagebuffer_, working_receiving_messagebuffer_);
+void tcpserver_t::SwapBuffers() {
+  std::lock_guard<std::mutex> lock(inboundMutex_);
+  // Since when this was called, all messages have been processed,
+  // we can clear the vector and reset it for new incoming messages
+  inboundMessages_[!activeInbound_].clear();
+  activeInbound_ = !activeInbound_;
 }
 
-std::span<message_t> tcpserver_t::get_messages() {
-  return {working_receiving_messagebuffer_->data(), working_receiving_messagebuffer_->size()};
+std::span<message_t> tcpserver_t::Messages() {
+  return std::span<message_t>{
+    inboundMessages_[!activeInbound_].data(),
+    inboundMessages_[!activeInbound_].size()
+  };
 }
 
-void tcpserver_t::reset_working_buffer() {
-  std::lock_guard<std::mutex> lock(buffermut_);
-  working_receiving_messagebuffer_->clear();
-  working_receiving_backbuffer_->clear();
+void tcpserver_t::Enqueue(message_t message) {
+  if(message.mem.len <= 0 || message.fd == INVALID_SOCKET_VALUE) return;
+
+  std::lock_guard<std::mutex> lock(outboundMutex_);
+  outboundMessages_[activeOutbound_].push_back(message);
 }
 
-void tcpserver_t::enqueue_message(message_t message) {
-  if(message.message.empty()) return;
-
-  std::lock_guard<std::mutex> lock(enqueuemut_);
-
-  // Resize byte-vector if necessary
-  size_t required_size = active_sending_backbuffer_->size() + message.message.size() + sizeof(uint32_t);
-  size_t start = active_sending_backbuffer_->size();
-  if(active_sending_backbuffer_->capacity() < required_size) {
-    active_sending_backbuffer_->reserve(required_size);
-  }
-
-  // Write size of message into buffer first as part of the message as per protocol
-  uint32_t len_be = htonl(message.message.size());
-  active_sending_backbuffer_->insert(
-    active_sending_backbuffer_->end(),
-    (u8*)&len_be,
-    (u8*)&len_be + sizeof(uint32_t)
-  );
-
-  // Write contents of message into the buffer
-  active_sending_backbuffer_->insert(
-    active_sending_backbuffer_->end(), 
-    message.message.begin(), 
-    message.message.end()
-  );
-
-  active_sending_messagebuffer_->emplace_back(
-    message.fd, 
-    std::span<u8>(
-      active_sending_backbuffer_->data() + start,
-      message.message.size() + sizeof(uint32_t)
-    )
-  );
-}
-
-
-void tcpserver_t::append_message(size_t index) {
-  int cfd = pollfds_[index].fd;
-  auto& iostate = client_iostates_[index];
-
-  std::lock_guard<std::mutex> lock(buffermut_);
-
-  size_t oldsize = active_receiving_backbuffer_->size(); // Get size since the vector's data might relocate on insert()
-
-  // Write message contents into the receiving byte-vector
-  active_receiving_backbuffer_->insert(active_receiving_backbuffer_->end(), iostate.partial_contents.data(), iostate.partial_contents.data() + iostate.expectedlen);
-
-  active_receiving_messagebuffer_->emplace_back(
-    cfd,
-    std::span<u8>(active_receiving_backbuffer_->data() + oldsize, iostate.expectedlen)
-  );
-}
-
-void tcpserver_t::poll_loop() {
+void tcpserver_t::StartPolling() {
   while(running_) {
-    // Swap enqueue buffers
-    if(!active_sending_messagebuffer_->empty()) {
-      std::lock_guard<std::mutex> lock(enqueuemut_);
-      std::swap(active_sending_backbuffer_, working_sending_backbuffer_);
-      std::swap(active_sending_messagebuffer_, working_sending_messagebuffer_);
-    }
-    // Drain enqueued messages and clear
-    if(!working_sending_messagebuffer_->empty()) {
-      drain_enqueued();
-      working_sending_backbuffer_->clear();
-      working_sending_messagebuffer_->clear();
+
+    // If the queue of outgoing messages is not empty,
+    // swap the buffers and move the messages to the respective client's stagings
+    // This way each client can have their own speed
+    if(!outboundMessages_[activeOutbound_].empty()) {
+      {
+        std::lock_guard<std::mutex> lock(outboundMutex_);
+        activeOutbound_ = !activeOutbound_;
+      }
+
+      for(auto& m : outboundMessages_[!activeOutbound_]) {
+        size_t index = fdToIndex_[m.fd];
+        auto& staging = iostagings_[index];
+        auto& pfd = pollfds_[index];
+        // Register the POLLOUT event for this connection
+        if(!(pfd.events & POLLOUT))
+          pfd.events |= POLLOUT;
+
+        staging.outboundMQ.emplace_back(std::move(m.mem));
+      }
+      outboundMessages_[!activeOutbound_].clear();
     }
 
     // Block and get number of events (count of sockets with an event)
     // TODO set correct timeout based on server's tick rate
-    int numevents = poll(pollfds_.data(), pollfds_.size(), POLL_TIMEOUT_MS); 
-    if(numevents < 0) {
-      // Poll error
+    int num_sockets_with_event = poll(pollfds_.data(), pollfds_.size(), POLL_TIMEOUT_MS);
+    if(num_sockets_with_event < 0) {
+      // Error
       // TODO
       continue;
     }
-    else if(numevents == 0) {
-      // Timeout
+    else if(num_sockets_with_event == 0) { // Timeout
       continue;
     }
 
-    if(pollfds_[0].revents & POLLIN) { // Check for new connections
-      accept_client();
-      --numevents;
+    if(pollfds_[0].revents & POLLIN) {
+      // Client trying to connect
+      AcceptConnection(); 
+      --num_sockets_with_event;
     }
 
-    consume_pollevents(numevents);
+    HandleIOEvents(num_sockets_with_event); // Handle IO events of existing connections
   }
 }
 
-void tcpserver_t::accept_client() {
-  sockaddr_in client_addr = {0};
-  socklen_t clen = sizeof(client_addr);
-  int cfd = accept(serverfd_, (sockaddr*)&client_addr, &clen);
-  if(cfd != INVALID_SOCKET_VALUE) {
-    // Set to non-block
-    // Meaning, recv() and send() return EAGAIN if nothing to be done
-    #ifdef _WIN32
-      u_long mode = 1;
-      ioctlsocket((SOCKET)cfd, FIONBIO, &mode);
-    #else
-      fcntl(cfd, F_SETFL, O_NONBLOCK);
-    #endif
-
-    pollfds_.emplace_back((SOCKET)cfd, POLLIN, 0);
-    client_iostates_.emplace_back();
-    fd_to_index_.insert_or_assign(cfd, pollfds_.size() - 1);
-  }
-}
-
-void tcpserver_t::consume_pollevents(int numevents) {
+void tcpserver_t::HandleIOEvents(int num_sockets_with_event) {
   static std::vector<size_t> toremove {};
 
-  // Reverse order loop so that indices to remove land in <toremove> in descending order 
-  for(size_t i = pollfds_.size() - 1; i > 0 && numevents; --i) {
+  // Reverse order loop so that indices to remove land in <toremove> in descending order. 
+  // Skip first one since its the acceptor
+  for(size_t i = pollfds_.size() - 1; i > 0 && num_sockets_with_event; --i) {
     auto& pfd = pollfds_[i];
-    
-    if(!pfd.revents) continue;
+    if(!pfd.revents) continue; // No events on this socket
 
-    --numevents;
+    --num_sockets_with_event;
 
-    if(pfd.revents & (POLLHUP | POLLERR)) { // Closed connection | error
+    if(pfd.revents & (POLLHUP | POLLERR)) { // Closed Connection | Error
       close(pfd.fd);
       toremove.push_back(i);
       continue;
     }
 
-    if(pfd.revents & POLLIN) { // Data ready to be read
-      auto result = handle_client(i);
-
-      if(result == io_status_e::ERR) {
+    if(pfd.revents & POLLIN) { // Something to read
+      auto result = ReadFromClient(i);
+      if(result == iostatus_e::ERR) {
         // TODO
-        // close connection for now
         close(pfd.fd);
         toremove.push_back(i);
         continue;
       }
-      else if(result == io_status_e::WORK_DONE) { // Message fully read, can be processed
-        append_message(i);
-        auto& iostate = client_iostates_[i];
-        iostate.plen_offset = iostate.pcontents_offset = 0;
-        iostate.expectedlen = 0;
-      }
     }
 
-    // Peer has ACK a message sent by us. The socket buffer has room for more data
-    if(pfd.revents & POLLOUT) { 
-      auto result = handle_write(i);
-
-      if(result == io_status_e::ERR) {
+    if(pfd.revents & POLLOUT) {
+      printf("Got Write Event for %i\n", pfd.fd);
+      // Peer has ACK a message sent by us. The socket buffer has room for more data
+      auto result = WriteToClient(i);
+      if(result == iostatus_e::ERR) {
         // TODO
-        // close connection for now
         close(pfd.fd);
         toremove.push_back(i);
-      }
-      else if(result == io_status_e::WORK_DONE) { // Fully written all bytes in client-buffer
-        // Use opportunity to reset write-state
-        auto& iostate = client_iostates_[i];
-        iostate.outgoing_buffer.clear();
-        iostate.current_outgoing_offset = 0;
-        // Since there is nothing more to right as of yet, remove the write event from socket
-        pfd.events &= ~POLLOUT;
       }
     }
   }
 
   if(toremove.empty()) return;
 
-  // Remove accumulated 
+  // Remove connections
   for(size_t index_to_remove : toremove) {
-    swapremove(index_to_remove);
+    SwapRemove(index_to_remove);
   }
   toremove.clear();
 }
 
-void tcpserver_t::swapremove(size_t index) {
+void tcpserver_t::AcceptConnection() {
+  sockaddr_in addr = {0};
+  socklen_t len = sizeof(addr);
+  int fd = accept(serverfd_, (sockaddr*)&addr, &len);
+  if(fd != INVALID_SOCKET_VALUE) {
+    // Set to non-block.
+    // Meaning, recv() and send() return EAGAIN if nothing to be done
+    #ifdef _WIN32
+      u_long mode = 1;
+      ioctlsocket((SOCKET)fd, FIONBIO, &mode);
+    #else
+      fcntl(fd, F_SETFL, O_NONBLOCK);
+    #endif
+
+    pollfds_.emplace_back((SOCKET)fd, POLLIN, 0);
+    iostagings_.emplace_back();
+    fdToIndex_.insert_or_assign(fd, pollfds_.size() - 1);
+    printf("Connection Accepted at %i\n", fd);
+  }
+}
+
+tcpserver_t::iostatus_e tcpserver_t::ReadFromClient(size_t index) {
+  int fd = pollfds_[index].fd;
+  auto& staging = iostagings_[index];
+
+  // TODO add a maximum time a client is allowed to take each read
+  // Read as many messages as possible
+  do {
+    do {
+      size_t toread = 0;
+      u8* dest = nullptr;
+      bool readlength = false;
+
+      // Messages start with their length - Read it first thing
+      if(staging.plenOffset < sizeof(uint32_t)) {
+        readlength = true;
+      }
+      else if(staging.expectedlen == 0) {
+        // When the length has been fully read, but not converted yet, do that now
+        uint32_t len_be = ntohl(staging.partlen);
+        if(len_be == 0 || len_be > MESSAGE_MAX_SIZE) {
+          // Invalid message size
+          // TODO 
+          return iostatus_e::ERR;
+        }
+        staging.expectedlen = len_be;
+        staging.partbody.reserve(staging.expectedlen);
+      }
+
+      if(readlength) {
+        toread = sizeof(uint32_t) - staging.plenOffset;
+        u8* ptr = (u8*)&staging.partlen;
+        ptr += staging.plenOffset;
+        dest = ptr;
+      }
+      else {
+        // If the message length has already been read and decoded, 
+        // we have to read the message's body
+        toread = staging.expectedlen - staging.pbodOffset;
+        dest = staging.partbody.data() + staging.pbodOffset;
+      }
+
+      if(toread == 0) break; // Seems like message has been fully send already
+
+      ssize_t chunk = recv(fd, (char*)dest, toread, 0);
+      if(chunk == 0) {// Client has closed the connection
+        return iostatus_e::ERR;
+      }
+      else if(chunk < 0) {
+        #ifdef _WIN32
+          int err = WSAGetLastError();
+          if(err != WSAEWOULDBLOCK) {
+            return iostatus_e::ERR;
+          }
+        #else
+          if(errno != EAGAIN && errno != EWOULDBLOCK) return iostatus_e::ERR;
+        #endif
+        // Partial read: Wait for next poll
+        return iostatus_e::SUSTAIN;
+      }
+
+      if(readlength) {
+        staging.plenOffset += chunk;
+      } 
+      else staging.pbodOffset += chunk;
+
+    } while(!staging.expectedlen || staging.partbody.size() < staging.expectedlen);
+
+    // Insert message
+    message_t m;
+    m.fd = fd;
+    m.mem.len = staging.expectedlen;
+    m.mem.data = (u8*)malloc(staging.expectedlen);
+    memcpy(m.mem.data, staging.partbody.data(), staging.expectedlen);
+    inboundMessages_[activeInbound_].emplace_back(std::move(m));
+    
+    // Reset staging
+    staging.expectedlen = 0;
+    staging.partlen = 0;
+    staging.pbodOffset = 0;
+    staging.plenOffset = 0;
+    staging.partbody.clear();
+  }
+  while(true);
+
+  return iostatus_e::SUSTAIN;
+}
+
+tcpserver_t::iostatus_e tcpserver_t::WriteToClient(size_t index) {
+  auto& pfd = pollfds_[index];
+  auto& staging = iostagings_[index];
+
+  while(!staging.outboundMQ.empty()) {
+    auto& message = staging.outboundMQ.front();
+
+    // Writing the message
+    do {
+      size_t towrite = 0;
+
+      // Start / complete writing length of the message
+      if(staging.bytesWrittenLength < sizeof(uint32_t)) {
+        towrite = sizeof(uint32_t) - staging.bytesWrittenLength;
+
+        size_t length = htonl(message.len); // Convert to little endian
+
+        u8* ptr = (u8*)&length;
+        ptr += staging.bytesWrittenLength;
+
+        ssize_t chunk = send(
+          pfd.fd,
+          (char*)ptr,
+          towrite,
+          0
+        );
+
+        if(chunk == 0) // Client has closed the connection
+          return iostatus_e::ERR;
+        else if(chunk < 0) {
+          #ifdef _WIN32
+            int err = WSAGetLastError();
+            if(err != WSAEWOULDBLOCK) return iostatus_e::ERR;
+          #else
+            if(errno != EAGAIN && errno != EWOULDBLOCK) return iostatus_e::ERR;
+          #endif
+          // Partial write: Wait for next poll
+          return iostatus_e::SUSTAIN;
+        }
+
+        staging.bytesWrittenLength += chunk;
+        continue;
+      }
+
+      towrite = message.len - staging.bytesWrittenBody;
+      ssize_t chunk = send(
+        pfd.fd,
+        (char*)(message.data + staging.bytesWrittenBody),
+        towrite,
+        0
+      );
+
+      if(chunk == 0) // Client has closed the connection
+        return iostatus_e::ERR;
+      else if(chunk < 0) {
+        #ifdef _WIN32
+          int err = WSAGetLastError();
+          if(err != WSAEWOULDBLOCK) return iostatus_e::ERR;
+        #else
+          if(errno != EAGAIN && errno != EWOULDBLOCK) return iostatus_e::ERR;
+        #endif
+        // Partial write: Wait for next poll
+        return iostatus_e::SUSTAIN;
+      }
+
+      staging.bytesWrittenBody += chunk;
+    } while(staging.bytesWrittenBody < message.len);
+
+    // Pop the message written and free memory
+    staging.PopFront();
+    // Reset for next message
+    staging.bytesWrittenLength = 0;
+    staging.bytesWrittenBody = 0;
+  }
+
+  // Queue is empty, nothing more to send, unregister POLLOUT event
+  pfd.events &= ~POLLOUT;
+
+  return iostatus_e::SUSTAIN;
+}
+
+void tcpserver_t::SwapRemove(size_t index) {
   int fd = pollfds_[index].fd;
 
   pollfds_[index] = std::move(pollfds_.back());
-  fd_to_index_[pollfds_[index].fd] = index;
+  fdToIndex_[pollfds_[index].fd] = index;
   pollfds_.pop_back();
 
-  client_iostates_[index] = std::move(client_iostates_.back());
-  client_iostates_.pop_back();
+  iostagings_[index] = std::move(iostagings_.back());
+  iostagings_.pop_back();
 
-  fd_to_index_.erase(fd);
-}
+  fdToIndex_.erase(fd);
 
-void tcpserver_t::drain_enqueued() {
-  for(auto& m : *working_sending_messagebuffer_) {
-    auto it = fd_to_index_.find(m.fd);
-    if(it == fd_to_index_.end()) {
-      // fd has been closed, drop message
-      continue;
-    }
-
-    size_t index = it->second;
-    auto& state = client_iostates_[index];
-    auto& pfd = pollfds_[index];
-    bool was_empty = state.outgoing_buffer.empty();
-
-    // Resize byte-vector if necessary
-    size_t required_size = state.outgoing_buffer.size() + m.message.size();
-    if(state.outgoing_buffer.capacity() < required_size) {
-      state.outgoing_buffer.reserve(required_size);
-    }
-
-    // Copy message bytes into the iostate's buffer
-    state.outgoing_buffer.insert(
-      state.outgoing_buffer.end(), 
-      m.message.begin(),
-      m.message.end()
-    );
-
-    if(was_empty) { // If there were no message to be sent before, activate write events
-      pfd.events |= POLLOUT;
-    }
-  }
-}
-
-tcpserver_t::io_status_e tcpserver_t::handle_client(size_t index) {
-  constexpr size_t LEN_SIZE = sizeof(uint32_t);
-
-  int cfd = pollfds_[index].fd;
-  auto& state = client_iostates_[index];
-
-  // Try to read as much as possible
-  ssize_t total_read = 0;
-  do {
-    size_t to_read = 0;
-    u8* dest = nullptr;
-    size_t len_read = state.plen_offset;
-
-    // Phase 1: Read length of message from stream
-    if(len_read < LEN_SIZE) {
-      to_read = LEN_SIZE - len_read;
-      dest = state.partial_len.data() + len_read;
-    }
-    
-    // PHASE 2: Decode length once only if bytes read match LEN_SIZE and is has not yet been decoded
-    else if(len_read == LEN_SIZE && state.expectedlen == 0) {
-      uint32_t len_be;
-      memcpy(&len_be, state.partial_len.data(), LEN_SIZE);
-      state.expectedlen = ntohl(len_be);
-      if(state.expectedlen == 0 || state.expectedlen > MESSAGE_MAX_SIZE) {
-        // Invalid message size, disconnect the client for now
-        // TODO error handling
-        return io_status_e::ERR;
-      }
-    }
-
-    // Phase 3: Read contents of the message
-    size_t contents_read = state.pcontents_offset;
-    if(state.expectedlen > 0 && contents_read < state.expectedlen) {
-      to_read = state.expectedlen - contents_read;
-      dest = state.partial_contents.data() + contents_read;
-    }
-
-    if(to_read == 0) break; // Nothing left to read
-
-    ssize_t mchunk = recv(cfd, (char*)dest, to_read, 0); // Read data
-    if(mchunk == 0) {
-      // Peer has closed the connection
-      return io_status_e::ERR;
-    }
-    else if(mchunk < 0) {
-      #ifdef _WIN32
-        int err = WSAGetLastError();
-        if(err != WSAEWOULDBLOCK) return io_status_e::ERR;
-      #else
-        if(errno != EAGAIN && errno != EWOULDBLOCK) return IO_STATUS::ERR;
-      #endif
-      // Partial read: Wait for next poll
-      break;
-    }
-
-    total_read += mchunk;
-
-    if(len_read < LEN_SIZE) {
-      state.plen_offset += mchunk;
-      continue;
-    } // All we had to do was read length.
-
-    state.pcontents_offset += mchunk;
-    if(state.expectedlen > 0 && state.pcontents_offset == state.expectedlen) {
-      // Message contents have been fully read
-      return io_status_e::WORK_DONE;
-    }
-  } while(total_read > 0 && running_);
-
-  return io_status_e::SUSTAIN;
-}
-
-tcpserver_t::io_status_e tcpserver_t::handle_write(size_t index) {
-  auto& state = client_iostates_[index];
-  auto& pfd = pollfds_[index];
-
-  // Write as much as we can
-  do {
-    size_t writable = state.outgoing_buffer.size() - state.current_outgoing_offset;
-    ssize_t wchunk = send(pfd.fd, (char*)(state.outgoing_buffer.data() + state.current_outgoing_offset), writable, 0);
-
-    if(wchunk == 0) {
-      // Peer has closed the connection
-      return io_status_e::ERR;
-    }
-    else if(wchunk < 0) {
-      #ifdef _WIN32
-        int err = WSAGetLastError();
-        if(err != WSAEWOULDBLOCK) return io_status_e::ERR;
-      #else
-        if(errno != EAGAIN && errno != EWOULDBLOCK) return io_status_e::ERR;
-      #endif
-      // Partial write: Wait for next poll
-      break;
-    }
-
-    state.current_outgoing_offset += wchunk;
-
-    if(state.current_outgoing_offset >= state.outgoing_buffer.size()) {
-      // Fully sent buffer
-      return io_status_e::WORK_DONE;
-    }
-  }
-  while(state.current_outgoing_offset < state.outgoing_buffer.size());
-
-  return io_status_e::SUSTAIN;
+  printf("Connection Shutdown on %i\n", fd);
 }
